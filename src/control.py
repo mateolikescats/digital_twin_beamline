@@ -57,22 +57,39 @@ def settings_string(volts: np.ndarray) -> str:
 
 def gradient_ascent(em: BeamlineEmulator, starts: np.ndarray,
                     objective: str = "max", target: float = 0.0) -> np.ndarray:
-    """Optimiza cada arranque con Adam sobre el gemelo. Devuelve puntos finales.
-    objective='max': maximizar hits. objective='target': acercar hits a target
-    penalizando incertidumbre (queremos acertar, no apostar)."""
+    """Optimiza cada arranque con Adam sobre el gemelo en 2 Fases (Coarse-to-Fine)."""
     V = torch.tensor(starts.copy(), requires_grad=True)
-    opt = torch.optim.Adam([V], lr=LR)
+    
+    # FASE 1: Búsqueda General Suave (Exploración)
+    opt1 = torch.optim.Adam([V], lr=LR)
     for _ in range(ASCENT_STEPS):
-        opt.zero_grad()
+        opt1.zero_grad()
         mean_hits, var_hits = em._predict_torch(V)
         if objective == "max":
-            loss = -mean_hits.sum()
+            # LCB Suave: penalizamos poco la incertidumbre para dejarlo explorar
+            loss = (-mean_hits + 0.5 * torch.sqrt(var_hits)).sum()
         else:
             loss = ((mean_hits - target) ** 2 + 0.5 * var_hits).sum()
         loss.backward()
-        opt.step()
+        opt1.step()
         with torch.no_grad():
             V.clamp_(V_MIN, V_MAX)
+            
+    # FASE 2: Búsqueda Fina Estricta (Explotación)
+    opt2 = torch.optim.Adam([V], lr=LR * 0.1)  # Tasa de aprendizaje 10x menor
+    for _ in range(ASCENT_STEPS // 2):
+        opt2.zero_grad()
+        mean_hits, var_hits = em._predict_torch(V)
+        if objective == "max":
+            # LCB Estricto: penalizamos severamente la incertidumbre para matar alucinaciones
+            loss = (-mean_hits + 2.0 * torch.sqrt(var_hits)).sum()
+        else:
+            loss = ((mean_hits - target) ** 2 + 2.0 * var_hits).sum()
+        loss.backward()
+        opt2.step()
+        with torch.no_grad():
+            V.clamp_(V_MIN, V_MAX)
+            
     return V.detach().numpy()
 
 
@@ -119,7 +136,7 @@ def main():
     cand = dedup(finals[order])[:TOP_K]
 
     rows = []
-    print(f"\n{'#':<3}{'pred':>7}{'σ':>6}{'robusto(±40V)':>15}")
+    print(f"\n{'#':<3}{'pred':>7}{'sigma':>6}{'robusto(+/-40V)':>15}")
     for i, v in enumerate(cand):
         m, s = em.predict(v)
         rob = robustness(em, v, rng)

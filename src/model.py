@@ -143,23 +143,33 @@ class BinomialLikelihood(_OneDimensionalLikelihood):
             total_count=self.trials, logits=function_samples)
 
 
-class _FeatureExtractor(torch.nn.Sequential):
+class _FeatureExtractor(torch.nn.Module):
     """Red del DKL: comprime las entradas al espacio latente donde vive el GP.
-    Para escalar a un beamline con más electrodos solo cambia dim_in."""
+    Para escalar a un beamline con más electrodos solo cambia dim_in.
+    (Mejora) Incluye una capa ARD inicial para escalar los voltajes."""
 
     def __init__(self, dim_in: int = len(ELECTRODES), dim_latent: int = LATENT_DIM):
-        super().__init__(
+        super().__init__()
+        # ARD weights (una escala por voltaje)
+        self.ard_weights = torch.nn.Parameter(torch.ones(dim_in))
+        
+        self.net = torch.nn.Sequential(
             torch.nn.Linear(dim_in, 32), torch.nn.Tanh(),
             torch.nn.Linear(32, 32), torch.nn.Tanh(),
             torch.nn.Linear(32, dim_latent),
         )
+
+    def forward(self, x):
+        # Escalar los inputs emulando el Automatic Relevance Determination
+        x_scaled = x * self.ard_weights
+        return self.net(x_scaled)
 
 
 class _LatentGP(gpytorch.models.ApproximateGP):
     """GP variacional sobre el logit. Variacional porque la binomial no es
     gaussiana y el posterior exacto no tiene forma cerrada; los puntos
     inductores (128) mantienen el costo bajo aunque crezca el dataset.
-    Si recibe un extractor (DKL), el kernel opera sobre el espacio latente."""
+    Si recibe un extractor (DKL), el kernel opera sobre el espacio latente y suma un kernel lineal."""
 
     def __init__(self, inducing_points: torch.Tensor,
                  feature_extractor: torch.nn.Module | None = None):
@@ -169,18 +179,28 @@ class _LatentGP(gpytorch.models.ApproximateGP):
             self, inducing_points, dist, learn_inducing_locations=True)
         super().__init__(strategy)
         self.feature_extractor = feature_extractor
-        ard_dims = LATENT_DIM if feature_extractor is not None else len(ELECTRODES)
+        
         self.mean_module = gpytorch.means.ConstantMean()
-        # Matérn 5/2 con ARD: un length-scale por dimensión -> el modelo aprende
-        # solo qué direcciones importan (interpretable en el informe).
-        self.covar_module = gpytorch.kernels.ScaleKernel(
-            gpytorch.kernels.MaternKernel(nu=2.5, ard_num_dims=ard_dims))
+        
+        if feature_extractor is not None:
+            # Kernel Aditivo: Matern en espacio Latente + Matern en espacio Crudo (ARD)
+            self.covar_dkl = gpytorch.kernels.ScaleKernel(
+                gpytorch.kernels.MaternKernel(nu=2.5, ard_num_dims=LATENT_DIM))
+            self.covar_raw = gpytorch.kernels.ScaleKernel(
+                gpytorch.kernels.MaternKernel(nu=2.5, ard_num_dims=len(ELECTRODES)))
+        else:
+            self.covar_module = gpytorch.kernels.ScaleKernel(
+                gpytorch.kernels.MaternKernel(nu=2.5, ard_num_dims=len(ELECTRODES)))
 
     def forward(self, x):
+        mean = self.mean_module(x)
         if self.feature_extractor is not None:
-            x = self.feature_extractor(x)
-        return gpytorch.distributions.MultivariateNormal(
-            self.mean_module(x), self.covar_module(x))
+            # Pasa por DKL y suma la covarianza del espacio latente y del crudo
+            z = self.feature_extractor(x)
+            covar = self.covar_dkl(z) + self.covar_raw(x)
+        else:
+            covar = self.covar_module(x)
+        return gpytorch.distributions.MultivariateNormal(mean, covar)
 
 
 class BeamlineEmulator:
@@ -303,9 +323,9 @@ def validate(em: BeamlineEmulator, X_val, y_val) -> float:
     print(f"  MAE global:              {np.abs(err).mean():.2f} hits")
     print(f"  MAE región informativa:  {mae_inf:.2f} hits ({mask.sum()} puntos)")
     print(f"  RMSE global:             {np.sqrt((err ** 2).mean()):.2f} hits")
-    # calibración de la incertidumbre: ~68% de los errores deberían caer en ±1σ
-    print(f"  Calibración |err|<1σ:    {(np.abs(err) < sigma).mean() * 100:.0f}%"
-          f"  (ideal ~68%)")
+    # calibración de la incertidumbre: ~68% de los errores deberían caer en ±1sigma
+    print(f"  Calibración |err|<1sigma:    {(np.abs(err) < sigma).mean() * 100:.0f}%"
+          f" (ideal ~68%)")
     return mae_inf
 
 
@@ -346,7 +366,7 @@ def main():
         importance /= importance.max()
         print("\n=== Importancia por electrodo (ARD, 1/length-scale) ===")
         for n, imp in sorted(zip(ELECTRODES, importance), key=lambda t: -t[1]):
-            print(f"  V{n:<3} {'█' * int(20 * imp)} {imp:.2f}")
+            print(f"  V{n:<3} {'#' * int(20 * imp)} {imp:.2f}")
 
     # --- honestidad / extrapolación (término E) ---------------------------------
     corner = np.full(8, 1000.0)
@@ -354,9 +374,8 @@ def main():
     best = X[np.argmax(y)]
     m_b, s_b = em.predict(best)
     print("\n=== Honestidad ===")
-    print(f"En el mejor punto conocido: {m_b:.1f} ± {s_b:.1f} (real: {y.max():.0f})")
-    print(f"En esquina extrema (+1000⁸): {m_c:.1f} ± {s_c:.1f} "
-          f"(σ debe ser claramente mayor)")
+    print(f"En el mejor punto conocido: {m_b:.1f} +/- {s_b:.1f} (real: {y.max().item():.0f})")
+    print(f"En esquina extrema (+1000^8): {m_c:.1f} +/- {s_c:.1f} (sigma debe ser claramente mayor)")
 
     # --- gradiente (término D): autograd vs diferencia finita del propio modelo -
     g = em.grad(best)
@@ -369,7 +388,7 @@ def main():
     rel = np.abs(g - fd).max() / (np.abs(fd).max() + 1e-12)
     print("\n=== Gradiente (autograd vs dif. finita interna) ===")
     print(f"d(hits)/dV en mejor punto: {np.round(g, 4)}")
-    print(f"error relativo máx: {rel:.2e}  (debe ser ~0; la comparación contra "
+    print(f"error relativo max: {rel:.2e}  (debe ser ~0; la comparacion contra "
           f"SIMION la hace control.py)")
 
     # --- admisibilidad (término G) ----------------------------------------------
